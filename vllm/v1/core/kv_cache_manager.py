@@ -5,7 +5,7 @@ import itertools
 from array import array
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Literal, overload
+from typing import Literal, Protocol, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
@@ -37,6 +37,16 @@ from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
+
+
+class BlockReservation(Protocol):
+    """One batch. A failed commit must be reversible before native mutation."""
+
+    def commit(self) -> None: ...
+
+    def abort(self, *, may_be_live: bool) -> None:
+        """Quarantine potentially visible pages instead of recycling them."""
+        ...
 
 
 @dataclass
@@ -221,6 +231,11 @@ class KVCacheManager:
         self.block_pool = self.coordinator.block_pool
         # Called when an allocation is short; returns True only if it can now proceed.
         self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
+        # Single scheduler owner only. The callback must not re-enter the pool.
+        # None from the callback means the entire batch was declined and unwound.
+        self.reserve_backing: (
+            Callable[[tuple[int, ...]], BlockReservation | None] | None
+        ) = None
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
             for manager in self.coordinator.single_type_managers
@@ -616,6 +631,11 @@ class KVCacheManager:
             A list of new allocated blocks.
 
         """
+        if self.reserve_backing is not None:
+            managers = self.coordinator.single_type_managers
+            if len(managers) != 1 or type(managers[0]) is not FullAttentionManager:
+                raise NotImplementedError("Backing requires one full attention group")
+
         # A step may need no slots of its own while still adopting computed
         # tokens: an async KV load, or a chunk that ends inside the replayed
         # range of a hit (SWA bounded replay).
@@ -754,57 +774,77 @@ class KVCacheManager:
         ):
             return None
 
-        if (
-            new_computed_block_list is not self.empty_kv_cache_blocks.blocks
-            or num_external_computed_tokens > 0
-        ):
-            # Append the new computed blocks to the request blocks until now to
-            # avoid the case where the new blocks cannot be allocated.
-            self.coordinator.allocate_new_computed_blocks(
-                request_id=request.request_id,
-                new_computed_blocks=new_computed_block_list,
-                num_local_computed_tokens=num_local_computed_tokens,
-                num_external_computed_tokens=num_external_computed_tokens,
-                num_tokens_main_model=num_tokens_main_model,
-                skip_zeroing_group_ids=skip_zeroing_group_ids,
+        reservation = None
+        if self.reserve_backing is not None:
+            ids = self.block_pool.preview_new_block_ids(
+                num_blocks_to_allocate, new_computed_block_list[0]
             )
+            if ids:
+                reservation = self.reserve_backing(ids)
+                if reservation is None:
+                    return None
 
-        new_blocks = self.coordinator.allocate_new_blocks(
-            request.request_id,
-            num_tokens_need_slot,
-            num_tokens_main_model,
-            num_encoder_tokens,
-            reachable_boundaries=boundaries,
-        )
-
-        # P/D: delay caching blocks if we have to recv from
-        # remote. Update state for locally cached blocks.
-        if delay_cache_blocks:
-            return self.create_kv_cache_blocks(new_blocks)
-
-        for mgr in self.coordinator.single_type_managers:
-            if isinstance(mgr, MambaManager):
-                mgr.prepare_prefill_checkpoint(
-                    request=request,
-                    total_computed_tokens=num_local_computed_tokens
-                    + num_external_computed_tokens,
+        native_started = False
+        try:
+            if reservation is not None:
+                reservation.commit()
+            native_started = True
+            if (
+                new_computed_block_list is not self.empty_kv_cache_blocks.blocks
+                or num_external_computed_tokens > 0
+            ):
+                # Append the new computed blocks to the request blocks until now to
+                # avoid the case where the new blocks cannot be allocated.
+                self.coordinator.allocate_new_computed_blocks(
+                    request_id=request.request_id,
+                    new_computed_blocks=new_computed_block_list,
+                    num_local_computed_tokens=num_local_computed_tokens,
+                    num_external_computed_tokens=num_external_computed_tokens,
                     num_tokens_main_model=num_tokens_main_model,
-                    prefill_end=prefill_end,
-                    retention_interval=self.coordinator.retention_interval,
+                    skip_zeroing_group_ids=skip_zeroing_group_ids,
                 )
 
-        # NOTE(woosuk): We want to commit (cache) up to num_local_computed_tokens
-        # + num_external_computed_tokens + num_new_tokens, but must exclude
-        # "non-committable" tokens (e.g., draft tokens that could be rejected).
-        # Therefore, we cap the number at `request.num_tokens`, ensuring only
-        # "finalized" tokens are cached.
-        num_tokens_to_cache = min(
-            total_computed_tokens + num_new_tokens,
-            request.num_tokens,
-        )
-        self.coordinator.cache_blocks(request, num_tokens_to_cache)
+            new_blocks = self.coordinator.allocate_new_blocks(
+                request.request_id,
+                num_tokens_need_slot,
+                num_tokens_main_model,
+                num_encoder_tokens,
+                reachable_boundaries=boundaries,
+            )
 
-        return self.create_kv_cache_blocks(new_blocks)
+            # P/D: delay caching blocks if we have to recv from
+            # remote. Update state for locally cached blocks.
+            if delay_cache_blocks:
+                return self.create_kv_cache_blocks(new_blocks)
+
+            for mgr in self.coordinator.single_type_managers:
+                if isinstance(mgr, MambaManager):
+                    mgr.prepare_prefill_checkpoint(
+                        request=request,
+                        total_computed_tokens=num_local_computed_tokens
+                        + num_external_computed_tokens,
+                        num_tokens_main_model=num_tokens_main_model,
+                        prefill_end=prefill_end,
+                        retention_interval=self.coordinator.retention_interval,
+                    )
+
+            # NOTE(woosuk): We want to commit (cache) up to num_local_computed_tokens
+            # + num_external_computed_tokens + num_new_tokens, but must exclude
+            # "non-committable" tokens (e.g., draft tokens that could be rejected).
+            # Therefore, we cap the number at `request.num_tokens`, ensuring only
+            # "finalized" tokens are cached.
+            num_tokens_to_cache = min(
+                total_computed_tokens + num_new_tokens,
+                request.num_tokens,
+            )
+            self.coordinator.cache_blocks(request, num_tokens_to_cache)
+
+            return self.create_kv_cache_blocks(new_blocks)
+        except BaseException:
+            # A watcher may already have fired. Do not assume native rollback.
+            if reservation is not None:
+                reservation.abort(may_be_live=native_started)
+            raise
 
     def cache_retained_blocks(self, request: Request) -> None:
         """Publish retained checkpoint keys before a connector stores them."""

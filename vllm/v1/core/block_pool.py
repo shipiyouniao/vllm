@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
 from collections.abc import Callable, Iterable, Sequence
+from itertools import islice
 from operator import attrgetter
 from typing import Any
 
@@ -700,6 +701,19 @@ class BlockPool:
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
         if moved_hashes:
             self._unmaterialized_block_ids.add(dst_block.block_id)
+
+    def preview_new_block_ids(
+        self, count: int, hits: Sequence[KVCacheBlock]
+    ) -> tuple[int, ...]:
+        """Full attention: capacity includes zero-ref hits removed by touch()."""
+        touched = {b.block_id for b in hits if not b.is_null and b.ref_cnt == 0}
+        needed = count - len(touched)
+        queue = self.free_block_queue.iter_blocks_after(None)
+        candidates = (b.block_id for b in queue if b.block_id not in touched)
+        ids = tuple(islice(candidates, needed))
+        if len(ids) != needed:
+            raise RuntimeError("Free queue shorter than admitted allocation")
+        return ids
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         """Get new blocks from the free block pool.
