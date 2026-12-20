@@ -185,6 +185,30 @@ def test_unsupported_manager_rejected_before_pruning():
     assert state(manager) == before and not backing.attempts
 
 
+def test_zero_ref_prefix_keeps_backing_when_suffix_shares_page():
+    manager = make_manager()
+    backing = Backing()
+    manager.reserve_backing = backing.reserve
+    first = request("first", BLOCK)
+    (hit,) = manager.allocate_slots(first, BLOCK).blocks[0]
+    prefix = hit.block_id
+    assert hit.ref_cnt == 1 and backing.owner == {prefix: 1}
+
+    manager.new_step_starts()
+    manager.free(first)
+    assert hit.ref_cnt == 0 and backing.pages == {page(prefix)}
+    assert backing.owner == {prefix: 1}
+
+    second = request("second", 2 * BLOCK)
+    hits, n, _ = manager.get_computed_blocks(second)
+    assert n == BLOCK and hits.blocks[0][0] is hit and hit.ref_cnt == 0
+    (suffix,) = manager.allocate_slots(second, BLOCK, n, hits).get_block_ids()[0]
+    assert hit.ref_cnt == 1 and manager.get_block_ids("second") == ([prefix, suffix],)
+    assert page(prefix) == page(suffix) and backing.pages == {page(prefix)}
+    assert backing.attempts == [(prefix,), (suffix,)]
+    assert backing.owner == {prefix: 1, suffix: 2}
+
+
 def test_rejected_growth_keeps_running_table():
     manager = make_manager()
     req = request("running", 24)

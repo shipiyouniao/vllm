@@ -233,6 +233,10 @@ class KVCacheManager:
         self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
         # Single scheduler owner only. The callback must not re-enter the pool.
         # None from the callback means the entire batch was declined and unwound.
+        # Prefix hits are adopted without another reservation, even from zero
+        # references. Keep each binding until vLLM permits release and its last
+        # reader finishes. A shared page must stay mapped until every block on
+        # it meets both conditions.
         self.reserve_backing: (
             Callable[[tuple[int, ...]], BlockReservation | None] | None
         ) = None
